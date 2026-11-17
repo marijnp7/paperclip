@@ -23,8 +23,9 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "../../../__tests__/helpers/embedded-postgres.js";
 import { createPostgresRunDispatchAdapter } from "./postgres.js";
-import { settleUnrecoverableExecutions } from "../../../services/execution-recovery-resolution.js";
+import { markExecutionReconciliation, settleUnrecoverableExecutions } from "../../../services/execution-recovery-resolution.js";
 import { getExecutionBlocker } from "../../../services/execution-blocker.js";
+import { legacyExecutionNeedsReconciliationWithEvidence } from "../../../services/legacy-execution-recovery.js";
 
 // Proves the DB-to-facts mapping this adapter owns for each state the two
 // run-dispatch gates decide on. `application/use-cases.test.ts` and
@@ -937,6 +938,97 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
     expect(await getExecutionBlocker(db, randomUUID(), issueId)).toBeNull();
     const adapter = createPostgresRunDispatchAdapter(db);
     await expect(adapter.cancelStaleQueuedRun({ companyId, runId, expectedStatus: "queued", now: new Date() })).resolves.toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
+  });
+
+  it("honors a reconciled source run across older resolved holds without replaying its actions", async () => {
+    const { companyId, agentId: ownerId } = await seedCompanyAndAgent();
+    const reviewerId = randomUUID(), issueId = randomUUID(), sourceRunId = randomUUID();
+    await seedAgent({ id: reviewerId, companyId, name: "Reviewer" });
+    await seedIssue({ companyId, issueId, status: "in_review", assigneeAgentId: ownerId,
+      executionState: { status: "pending", currentStageId: randomUUID(), currentStageIndex: 0,
+        currentStageType: "review", currentParticipant: { type: "agent", agentId: reviewerId, userId: null },
+        returnAssignee: { type: "agent", agentId: ownerId, userId: null }, reviewRequest: null,
+        completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null },
+    });
+    await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId: reviewerId,
+      status: "cancelled", contextSnapshot: { issueId } });
+    const holds = await db.insert(issueRecoveryActions).values([0, 1, 2].map(index => ({
+      companyId, sourceIssueId: issueId, kind: "active_run_watchdog" as const, ownerType: "board" as const,
+      cause: "legacy_execution_requires_reconciliation", status: "resolved" as const,
+      outcome: "blocked" as const, fingerprint: `old-hold:${sourceRunId}:${index}`,
+      evidence: { runId: sourceRunId, automaticRecovery: { replay: "blocked", actionOutcome: "unknown" } },
+      nextAction: "Inspect the stopped reviewer before continuing.",
+    }))).returning();
+    expect(await getExecutionBlocker(db, companyId, issueId)).not.toBeNull();
+
+    const decision = { runId: sourceRunId, providerStopped: true as const,
+      actionOutcome: "mixed" as const,
+      outcomeEvidence: "Operator checked each recorded action and documented completed and skipped work." };
+    await markExecutionReconciliation(db, holds[0]!, decision, "operator");
+    expect(await getExecutionBlocker(db, companyId, issueId)).toBeNull();
+    expect(await getExecutionBlocker(db, randomUUID(), issueId)).toBeNull();
+    const history = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+    expect(history).toHaveLength(3);
+    expect(history.filter(action => action.evidence.automaticRecovery?.replay === "blocked")).toHaveLength(2);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, sourceRunId))).toHaveLength(0);
+
+    // A new reviewer dispatch is admitted; the stopped source run stays terminal.
+    const dispatchId = await seedRun({ companyId, agentId: reviewerId, contextSnapshot: { issueId, wakeReason: "issue_assigned" } });
+    expect(await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({
+      companyId, runId: dispatchId, expectedStatus: "queued", now: new Date(),
+    })).toMatchObject({ outcome: "not_stale" });
+    expect((await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, sourceRunId)))[0]?.status).toBe("cancelled");
+
+    const [otherRun] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId,
+      kind: "active_run_watchdog", ownerType: "board", cause: "legacy_execution_requires_reconciliation",
+      status: "resolved", fingerprint: `other:${sourceRunId}`, nextAction: "Unknown writes need inspection.",
+      evidence: { runId: randomUUID(), automaticRecovery: { replay: "blocked", actionOutcome: "unknown" } },
+    }).returning();
+    expect(await getExecutionBlocker(db, companyId, issueId)).toMatchObject({ recoveryActionId: otherRun!.id });
+    await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.id, otherRun!.id));
+
+    const [unsafe] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId,
+      kind: "active_run_watchdog", ownerType: "board", cause: "legacy_execution_requires_reconciliation",
+      status: "resolved", fingerprint: `unsafe:${sourceRunId}`, nextAction: "Repair the workspace.",
+      evidence: { runId: sourceRunId, workspaceRestoreFailure: "restore_unsafe_archive",
+        automaticRecovery: { replay: "blocked" } },
+    }).returning();
+    expect(await getExecutionBlocker(db, companyId, issueId)).toMatchObject({ recoveryActionId: unsafe!.id });
+  });
+
+  it("keeps an unknown source held when only another issue has a run decision", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const issueId = randomUUID(), otherIssueId = randomUUID(), sourceRunId = randomUUID();
+    await seedIssue({ companyId, issueId, status: "in_review", assigneeAgentId: agentId });
+    await seedIssue({ companyId, issueId: otherIssueId, status: "in_review", assigneeAgentId: agentId });
+    const [held] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId,
+      kind: "active_run_watchdog", ownerType: "board", cause: "legacy_execution_requires_reconciliation",
+      status: "resolved", fingerprint: `held:${sourceRunId}`, nextAction: "Inspect uncertain work.",
+      evidence: { runId: sourceRunId, automaticRecovery: { replay: "blocked", actionOutcome: "unknown" } },
+    }).returning();
+    await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: otherIssueId,
+      kind: "active_run_watchdog", ownerType: "board", cause: "legacy_execution_requires_reconciliation",
+      status: "resolved", fingerprint: `reconciled:${sourceRunId}`, nextAction: "Other issue reconciled.",
+      evidence: { runId: sourceRunId, executionReconciliation: { runId: sourceRunId,
+        providerStopped: true, actionOutcome: "not_performed", outcomeEvidence: "Verified no provider action happened on this other issue.",
+        actorId: "operator", recordedAt: new Date().toISOString() } },
+    });
+    expect(await getExecutionBlocker(db, companyId, issueId)).toMatchObject({ recoveryActionId: held!.id });
+  });
+
+  it("exempts a cancelled review wait only with consistent pre-dispatch evidence", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const issueId = randomUUID(), runId = randomUUID();
+    await seedIssue({ companyId, issueId, status: "in_review", assigneeAgentId: agentId });
+    const [run] = await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId,
+      status: "cancelled", runtimeMode: "legacy", errorCode: "issue_continuation_waiting_on_review",
+      contextSnapshot: { issueId }, resultJson: { stopReason: "issue_continuation_waiting_on_review",
+        timeoutSource: "stale_queued_run_gate" },
+    }).returning();
+    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, run!)).toBe(false);
+    await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId,
+      seq: 1, eventType: "adapter.invoke", payload: { adapterType: "codex_local" } });
+    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, run!)).toBe(true);
   });
 
   it.each(["active", "resolved"])("allows a new message through a historical %s interruption hold", async status => {

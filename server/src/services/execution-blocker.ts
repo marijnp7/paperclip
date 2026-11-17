@@ -12,6 +12,20 @@ import { unreconciledNativeExportPredicate } from "./native-runtime/native-works
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
 
+/** A source-run decision covers older resolved no-replay records for that exact
+ * company and issue. Active holds and retained workspace failures keep authority. */
+const resolvedSiblingRunReconciled = sql`exists (select 1 from ${issueRecoveryActions} as reconciled_source_run
+  where reconciled_source_run.company_id = ${issueRecoveryActions.companyId}
+    and reconciled_source_run.source_issue_id = ${issueRecoveryActions.sourceIssueId}
+    and reconciled_source_run.status = 'resolved'
+    and ${issueRecoveryActions.evidence}->>'runId' ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    and reconciled_source_run.evidence->'executionReconciliation'->>'runId' = ${issueRecoveryActions.evidence}->>'runId'
+    and reconciled_source_run.evidence->'executionReconciliation'->>'providerStopped' = 'true'
+    and reconciled_source_run.evidence->'executionReconciliation'->>'actionOutcome' in ('completed', 'not_performed', 'mixed')
+    and length(reconciled_source_run.evidence->'executionReconciliation'->>'outcomeEvidence') >= 20
+    and reconciled_source_run.evidence->'executionReconciliation'->>'actorId' is not null
+    and reconciled_source_run.evidence->'executionReconciliation'->>'recordedAt' is not null)`;
+
 export async function hasPendingRunCleanup(db: Db, companyId: string, runId: string): Promise<boolean> {
   const [state] = await db.execute<{ pending: boolean }>(sql`SELECT
     ${heartbeatRuns.runnerProfileJson}->>'nativeWorkspaceFinalizationOwner' IS NOT NULL
@@ -46,7 +60,14 @@ export function executionBlockerPredicate() {
     or(unreconciledNativeExportPredicate(), and(
       inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]),
       or(inArray(issueRecoveryActions.status, ["active", "escalated"]),
-        sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`),
+        and(
+          sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
+          or(
+            sql`${issueRecoveryActions.evidence}->>'workspaceRestoreFailure' = 'restore_unsafe_archive'`,
+            sql`${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema' = ${LEGACY_WORKSPACE_RECOVERY_SCHEMA}`,
+            not(resolvedSiblingRunReconciled),
+          ),
+        )),
     )),
   );
 }
